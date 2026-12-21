@@ -304,8 +304,9 @@ function prevOf(owner, s){
   if(p.t==='guess') return { kind:'text', text:clean(p.text || '(빈칸)') };
   return { kind:'img', owner, step:s-1, blank: !!p.blank };
 }
+const imgKey = (owner, step) => (S && S.gid || '') + '_' + owner + '_' + step;
 function loadImg(owner, step, el){
-  const key = owner+'_'+step;
+  const key = imgKey(owner, step);
   const put = d => { if(!el.isConnected) return; el.innerHTML = d ? `<img src="${d}" alt="">` : '(빈 그림)'; };
   if(imgCache[key] !== undefined) return put(imgCache[key]);
   el.textContent = '그림 불러오는 중…';
@@ -630,7 +631,7 @@ function startGame(){
   db.ref(`${NODE}/${me.code}/img`).remove();
   db.ref(`${NODE}/${me.code}/live`).remove();
   for(const k in imgCache) delete imgCache[k];
-  stRef.update({ phase:'word', order, books, step:0, done:null, votes:null, rv:null, hide:null, timerEnd: now() + 30000 });
+  stRef.update({ phase:'word', gid: rid(), order, books, step:0, done:null, votes:null, rv:null, hide:null, timerEnd: now() + 30000 });
 }
 function startStep(s){
   return stRef.update({ phase:'play', step:s, timerEnd: now() + timerFor(s)*1000 });
@@ -692,7 +693,7 @@ async function submitPage(auto){
       const data = pad ? pad.exportImg() : '';
       const blank = !pad || pad.strokes.length === 0;
       if(!blank) await db.ref(`${NODE}/${me.code}/img/${owner}/p${s}`).set(data);
-      imgCache[owner+'_'+s] = blank ? '' : data;
+      imgCache[imgKey(owner, s)] = blank ? '' : data;
       u[`books/${owner}/pages/p${s}`] = { t:'draw', by:me.id, blank };
     } else {
       const el = document.getElementById('gIn');
@@ -1190,7 +1191,8 @@ function openMonitor(){
   mon.list.on('value', snap => {
     const all = snap.val() || {}, cut = now() - ROOM_LIST_HOURS * 3600e3;
     // 이 기기(선생님)가 만든 방만
-    const codes = Object.keys(all).filter(c => all[c].host === TID && (all[c].created || 0) > cut);
+    const keep = now() - ROOM_CLEAN_HOURS * 3600e3;
+    const codes = Object.keys(all).filter(c => all[c].host === TID && (all[c].created || 0) > keep);
     codes.forEach(c => {
       if(mon.subs[c]) return;
       mon.data[c] = { s:null, live:{} };
