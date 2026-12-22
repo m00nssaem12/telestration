@@ -218,11 +218,33 @@ const FIREBASE_CONFIG = {
   messagingSenderId: "383440498987",
   appId: "1:383440498987:web:125ce81a90bd4b02b4156e"
 };
+// 두 번째 프로젝트 — 방을 나눠 담아 동시 접속 한도(프로젝트마다 100명)를 늘림
+const FIREBASE_CONFIG_2 = {
+  apiKey: "AIzaSyAFhPSAjzNjuAuDYaU6gedj_tDBqg6gOjE",
+  authDomain: "telestration-9461c.firebaseapp.com",
+  databaseURL: "https://telestration-9461c-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "telestration-9461c",
+  storageBucket: "telestration-9461c.firebasestorage.app",
+  messagingSenderId: "117882886375",
+  appId: "1:117882886375:web:2310d181dc8c0816d2aa42"
+};
+// 세 번째 프로젝트
+const FIREBASE_CONFIG_3 = {
+  apiKey: "AIzaSyBzSCVQaFvdb3NOk2odST8PCTyMgdNu1uA",
+  authDomain: "telestration-26b83.firebaseapp.com",
+  databaseURL: "https://telestration-26b83-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "telestration-26b83",
+  storageBucket: "telestration-26b83.firebasestorage.app",
+  messagingSenderId: "996764366104",
+  appId: "1:996764366104:web:d21fcedbe0e1d14d9e9a6d"
+};
+// 프로젝트를 더 늘리려면 여기에 config를 추가하면 돼요 (방 코드 첫 글자로 프로젝트가 정해짐)
+const FIREBASE_CONFIGS = [FIREBASE_CONFIG, FIREBASE_CONFIG_2, FIREBASE_CONFIG_3];
 // 텔레스트레이션 전용 프로젝트
 const NODE = 'teleRooms';   // 방 전체 (상태 + 그림)
 const LIST = 'teleLobby';   // 방 목록용 작은 정보
 const ROOM_LIST_HOURS = 3;           // 방 목록에 보여 줄 시간
-const ROOM_CLEAN_HOURS = 12;         // 이보다 오래된 방은 자동 삭제
+const ROOM_CLEAN_HOURS = 5;          // 방을 만든 지 5시간이 지나면 자동 삭제
 const MASTER_PW = 'M00N';
 const GUESS_SEC = 40;   // 추리(글쓰기) 시간
 const MIN_P = 4, MAX_P = 8;
@@ -284,25 +306,74 @@ function clean(t){ return hasBad(t) ? '(가려진 말)' : t; }
 function localBan(){ try{ const b = JSON.parse(localStorage.getItem('tele_ban')||'[]'); return Array.isArray(b) ? b : []; }catch(e){ return []; } }
 
 /* ===================== 기본 도구 ===================== */
-let db = null, offset = 0;
+/* 여러 프로젝트 나눠 쓰기
+   - 방 코드 첫 글자로 어느 프로젝트에 있는 방인지 정해요 (CODE_CHARS 순서 % 프로젝트 수).
+   - 학생 기기는 자기 방이 있는 프로젝트 하나에만 연결돼요. 첫 화면에서는 아무 데도 연결하지 않아요.
+   - 방 목록 전체(LIST)를 읽는 선생님 기능(모니터·방 관리·오래된 방 정리)은 모든 프로젝트를 합쳐서 봐요. */
+const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+let DBS = [], offset = 0, connected = false, lastShard = 0;
+const shardState = [];
 try{
-  if(FIREBASE_CONFIG.apiKey){
-    firebase.initializeApp(FIREBASE_CONFIG);
-    db = firebase.database();
-    db.ref('.info/serverTimeOffset').on('value', s => offset = s.val() || 0);
+  FIREBASE_CONFIGS.forEach((c, i) => { if(c && c.apiKey){ const app = i ? firebase.initializeApp(c, 'p' + i) : firebase.initializeApp(c); DBS.push(app.database()); shardState.push({ on:false, conn:false, off:0 }); } });
+}catch(e){ console.error(e); DBS = []; }
+function shardOf(code){ const k = CODE_CHARS.indexOf(String(code || '')[0]); return DBS.length ? Math.max(0, k) % DBS.length : 0; }
+function ensureShard(i){
+  const st = shardState[i]; if(!st || st.on) return; st.on = true;
+  DBS[i].ref('.info/serverTimeOffset').on('value', s => { st.off = s.val() || 0; if(i === lastShard) offset = st.off; });
+  DBS[i].ref('.info/connected').on('value', s => { st.conn = !!s.val(); if(i === lastShard) connected = st.conn; });
+}
+function useShard(i){ ensureShard(i); lastShard = i; offset = shardState[i].off; connected = shardState[i].conn; }
+// 모든 프로젝트의 같은 목록을 합쳐 읽기 (한 곳이 응답하지 않아도 나머지는 보여 줌)
+function multiRef(path){
+  const subs = [];
+  return {
+    once: async () => {
+      const parts = await Promise.all(DBS.map((d, i) => { ensureShard(i); return withTimeout(d.ref(path).once('value'), 8000).then(x => x.val() || {}).catch(() => ({})); }));
+      const v = Object.assign({}, ...parts); return { val: () => v, exists: () => Object.keys(v).length > 0 };
+    },
+    on: (ev, cb) => {
+      const vals = DBS.map(() => ({}));
+      DBS.forEach((d, i) => { ensureShard(i); const r = d.ref(path); const h = r.on('value', x => { vals[i] = x.val() || {}; const v = Object.assign({}, ...vals); cb({ val: () => v, exists: () => Object.keys(v).length > 0 }); }); subs.push([r, h]); });
+    },
+    off: () => { subs.splice(0).forEach(([r, h]) => r.off('value', h)); }
+  };
+}
+// 여러 칸을 한 번에 바꾸기: 방 코드별로 해당 프로젝트에 나눠서 보냄
+function rootRef(){
+  return { update: u => {
+    const g = {};
+    Object.keys(u).forEach(k => { const m = k.match(/\/([A-Z0-9]{4})(\/|$)/); const i = m ? shardOf(m[1]) : lastShard; (g[i] = g[i] || {})[k] = u[k]; });
+    return Promise.all(Object.keys(g).map(i => { ensureShard(+i); return DBS[+i].ref().update(g[i]); }));
+  } };
+}
+const ROUTE = new RegExp('^(?:' + NODE + '|' + LIST + ')/([A-Z0-9]{4})(?:/|$)');
+let db = null;
+if(DBS.length) db = {
+  ref(path){
+    if(!path) return rootRef();
+    if(path === NODE || path === LIST) return multiRef(path);
+    if(path.startsWith('.info')){ ensureShard(lastShard); return DBS[lastShard].ref(path); }
+    const m = path.match(ROUTE);
+    const i = m ? shardOf(m[1]) : lastShard;
+    ensureShard(i);
+    return DBS[i].ref(path);
   }
-}catch(e){ console.error(e); db = null; }
+};
 const now = () => Date.now() + offset;
 // 서버가 응답하지 않으면 계속 기다리지 않고 알려 주기
 function withTimeout(p, ms){ return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms || 10000))]); }
 function netFail(){ modal(`<h2>서버에 연결하지 못했어요</h2><p>지금 접속한 사람이 너무 많거나 인터넷이 끊겼을 수 있어요. 잠시 뒤 다시 해 보세요.</p><p class="note">무료 Firebase는 한 프로젝트에 동시에 100명까지만 연결돼요. 자주 이러면 선생님께 알려 주세요.</p><div class="row mt"><button class="btn" onclick="closeModal()">닫기</button></div>`); }
-let connected = false;
-try{ if(db) db.ref('.info/connected').on('value', s => { connected = !!s.val(); }); }catch(e){}
 const $app = document.getElementById('app');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const rid = () => Math.random().toString(36).slice(2, 10);
 const shuffle = a => { a = a.slice(); for(let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } return a; };
-function genCode(){ const c='ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let s=''; for(let i=0;i<4;i++) s+=c[Math.floor(Math.random()*c.length)]; return s; }
+function genCode(shard){
+  const c = CODE_CHARS, n = Math.max(1, DBS.length);
+  const first = shard == null ? c : c.split('').filter((ch, k) => k % n === shard).join('');   // 첫 글자로 프로젝트 정하기
+  let s = first[Math.floor(Math.random()*first.length)];
+  for(let i=1;i<4;i++) s += c[Math.floor(Math.random()*c.length)];
+  return s;
+}
 function toast(msg){ const t=document.createElement('div'); t.className='toast'; t.textContent=msg; document.body.appendChild(t); setTimeout(()=>t.remove(),2200); }
 function getWords(){
   try{ const w = JSON.parse(localStorage.getItem('tele_words')||'null'); if(Array.isArray(w) && w.length>=6) return w; }catch(e){}
@@ -484,14 +555,21 @@ async function cleanOldRooms(){
 
 async function createRoom(opts){
   if(!opts.noClean) cleanOldRooms();
-  let code='';
-  try{
-    for(let i=0;i<10;i++){
-      code = genCode();
-      const ex = await withTimeout(db.ref(`${NODE}/${code}/s/phase`).once('value'));
-      if(!ex.exists()) break;
-    }
-  }catch(e){ netFail(); return null; }
+  // 프로젝트를 무작위 순서로 시도: 한 곳이 꽉 차서 응답이 없으면 다음 프로젝트에 만들기
+  let code = '', ok = false;
+  const order = DBS.map((_, i) => i).sort(() => Math.random() - .5);
+  for(const sh of order){
+    try{
+      for(let i=0;i<10;i++){
+        code = genCode(sh);
+        const ex = await withTimeout(db.ref(`${NODE}/${code}/s/phase`).once('value'), 7000);
+        if(!ex.exists()) break;
+      }
+      ok = true; break;
+    }catch(e){ console.warn('프로젝트', sh, '응답 없음'); }
+  }
+  if(!ok){ netFail(); return null; }
+  useShard(shardOf(code));
   const id = opts.viewer ? TID : rid();
   const title = opts.title || '';
   const s = { phase:'lobby', host:id, title, locked:false, ban: localBan(), settings:{ timer:opts.timer, vote:!!opts.vote } };
@@ -562,6 +640,7 @@ async function joinRoom(code, name){
   code = (code||'').trim().toUpperCase(); name = (name||'').trim().slice(0,8);
   if(!/^[A-Z0-9]{4}$/.test(code)){ toast('방 코드 4글자를 확인해 주세요'); return; }
   if(!name){ toast('이름을 입력해 주세요'); return; }
+  useShard(shardOf(code));
   const snap = await withTimeout(db.ref(`${NODE}/${code}/s`).once('value')).catch(() => null);
   const s = snap ? snap.val() : null;
   if(!s){ if(!connected){ netFail(); return; } toast('그런 방이 없어요'); return; }
@@ -587,6 +666,7 @@ let connRef = null, hostTimer = null;
 function enterRoom(code, id, name, viewer){
   me = { id, name, code, viewer };
   try{ localStorage.setItem('tele_me', JSON.stringify(me)); }catch(e){}
+  useShard(shardOf(code));
   stRef = db.ref(`${NODE}/${code}/s`);
   screenKey = '';
   if(!viewer){
