@@ -167,17 +167,17 @@ table.score th{background:var(--ink);color:#fff}
    Realtime Database 규칙에 teleRooms 노드를 추가해야 합니다.
    ========================================================= */
 const FIREBASE_CONFIG = {
-  apiKey: "AIzaSyB7E-A8Tfv30VGSKBIUhmxBHMf4U7hlflc",
-  authDomain: "lasvegas-e9826.firebaseapp.com",
-  databaseURL: "https://lasvegas-e9826-default-rtdb.asia-southeast1.firebasedatabase.app",
-  projectId: "lasvegas-e9826",
-  storageBucket: "lasvegas-e9826.firebasestorage.app",
-  messagingSenderId: "757593935887",
-  appId: "1:757593935887:web:445c283238217b5dacd37a"
+  apiKey: "AIzaSyBcWGYatFQmpU7OSOL9m1LDyYnLGcd46lc",
+  authDomain: "telestration-2beff.firebaseapp.com",
+  databaseURL: "https://telestration-2beff-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "telestration-2beff",
+  storageBucket: "telestration-2beff.firebasestorage.app",
+  messagingSenderId: "383440498987",
+  appId: "1:383440498987:web:125ce81a90bd4b02b4156e"
 };
-// lasvegas 노드 아래에 따로 저장 (라스베가스 게임의 rooms 와 겹치지 않음)
-const NODE = 'lasvegas/teleRooms';   // 방 전체 (상태 + 그림)
-const LIST = 'lasvegas/teleLobby';   // 방 목록용 작은 정보
+// 텔레스트레이션 전용 프로젝트
+const NODE = 'teleRooms';   // 방 전체 (상태 + 그림)
+const LIST = 'teleLobby';   // 방 목록용 작은 정보
 const ROOM_LIST_HOURS = 3;           // 방 목록에 보여 줄 시간
 const ROOM_CLEAN_HOURS = 12;         // 이보다 오래된 방은 자동 삭제
 const MASTER_PW = 'M00N';
@@ -250,6 +250,11 @@ try{
   }
 }catch(e){ console.error(e); db = null; }
 const now = () => Date.now() + offset;
+// 서버가 응답하지 않으면 계속 기다리지 않고 알려 주기
+function withTimeout(p, ms){ return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms || 10000))]); }
+function netFail(){ modal(`<h2>서버에 연결하지 못했어요</h2><p>지금 접속한 사람이 너무 많거나 인터넷이 끊겼을 수 있어요. 잠시 뒤 다시 해 보세요.</p><p class="note">무료 Firebase는 한 프로젝트에 동시에 100명까지만 연결돼요. 자주 이러면 선생님께 알려 주세요.</p><div class="row mt"><button class="btn" onclick="closeModal()">닫기</button></div>`); }
+let connected = false;
+try{ if(db) db.ref('.info/connected').on('value', s => { connected = !!s.val(); }); }catch(e){}
 const $app = document.getElementById('app');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const rid = () => Math.random().toString(36).slice(2, 10);
@@ -437,20 +442,22 @@ async function cleanOldRooms(){
 async function createRoom(opts){
   if(!opts.noClean) cleanOldRooms();
   let code='';
-  for(let i=0;i<10;i++){
-    code = genCode();
-    const ex = await db.ref(`${NODE}/${code}/s/phase`).once('value');
-    if(!ex.exists()) break;
-  }
+  try{
+    for(let i=0;i<10;i++){
+      code = genCode();
+      const ex = await withTimeout(db.ref(`${NODE}/${code}/s/phase`).once('value'));
+      if(!ex.exists()) break;
+    }
+  }catch(e){ netFail(); return null; }
   const id = opts.viewer ? TID : rid();
   const title = opts.title || '';
   const s = { phase:'lobby', host:id, title, locked:false, ban: localBan(), settings:{ timer:opts.timer, vote:!!opts.vote } };
   if(!opts.viewer) s.players = { [id]: { name:opts.name, on:true, t:Date.now() } };
   const TS = firebase.database.ServerValue.TIMESTAMP;
   try{
-    await db.ref(`${NODE}/${code}`).set({ created: TS, s });
+    await withTimeout(db.ref(`${NODE}/${code}`).set({ created: TS, s }));
     await db.ref(`${LIST}/${code}`).set({ created: TS, title, n: opts.viewer?0:1, phase:'lobby', locked:false, host:id });
-  }catch(e){ console.error(e); modal(`<h2>방을 만들 수 없어요</h2><p>Firebase 규칙에서 <b>lasvegas</b> 노드가 열려 있는지 확인해 주세요.</p><div class="row mt"><button class="btn" onclick="closeModal()">닫기</button></div>`); return null; }
+  }catch(e){ console.error(e); if(e && e.message === 'timeout'){ netFail(); return null; } modal(`<h2>방을 만들 수 없어요</h2><p>Firebase 규칙에서 <b>teleRooms</b>와 <b>teleLobby</b> 노드가 열려 있는지 확인해 주세요.</p><div class="row mt"><button class="btn" onclick="closeModal()">닫기</button></div>`); return null; }
   if(opts.noEnter) return code;
   enterRoom(code, id, opts.name||'', !!opts.viewer);
   return code;
@@ -529,9 +536,9 @@ async function joinRoom(code, name){
   code = (code||'').trim().toUpperCase(); name = (name||'').trim().slice(0,8);
   if(!/^[A-Z0-9]{4}$/.test(code)){ toast('방 코드 4글자를 확인해 주세요'); return; }
   if(!name){ toast('이름을 입력해 주세요'); return; }
-  const snap = await db.ref(`${NODE}/${code}/s`).once('value');
-  const s = snap.val();
-  if(!s){ toast('그런 방이 없어요'); return; }
+  const snap = await withTimeout(db.ref(`${NODE}/${code}/s`).once('value')).catch(() => null);
+  const s = snap ? snap.val() : null;
+  if(!s){ if(!connected){ netFail(); return; } toast('그런 방이 없어요'); return; }
   pendingBan = s.ban || [];
   if(hasBad(name)){ toast('이름에 쓸 수 없는 말이 있어요'); return; }
   const players = s.players || {};
