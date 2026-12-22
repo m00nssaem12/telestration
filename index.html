@@ -478,24 +478,8 @@ function syncListEntry(){
 let listRef = null;
 function stopRoomList(){ if(listRef){ listRef.off(); listRef = null; } }
 function startRoomList(){
+  // 다른 선생님 방이 보이지 않도록 열려 있는 방 목록은 보여 주지 않아요 (방 코드·QR·주소로만 들어가기)
   stopRoomList();
-  listRef = db.ref(LIST);
-  listRef.on('value', snap => {
-    const box = document.getElementById('roomList'); if(!box) { stopRoomList(); return; }
-    const all = snap.val() || {}, cut = now() - ROOM_LIST_HOURS * 3600e3;
-    const rows = Object.keys(all).filter(c => all[c].phase === 'lobby' && (all[c].created||0) > cut)
-      .sort((a,b) => (all[b].created||0) - (all[a].created||0));
-    box.innerHTML = rows.length ? rows.map(c => {
-      const r = all[c], full = (r.n||0) >= MAX_P;
-      return `<div class="roomrow ${r.locked||full?'off':''}" data-code="${c}">
-        <span class="rc">${c}</span><span class="rt">${esc(clean(r.title||('방 '+c)))}</span>
-        <span class="note">${r.n||0}/${MAX_P}명${r.locked?' · 잠김':full?' · 가득 참':''}</span></div>`;
-    }).join('') : '<div class="note">지금 열려 있는 방이 없어요</div>';
-    box.querySelectorAll('.roomrow:not(.off)').forEach(el => el.onclick = () => {
-      document.getElementById('jCode').value = el.dataset.code;
-      document.getElementById('jName').focus();
-    });
-  });
 }
 
 function joinForm(){
@@ -512,8 +496,6 @@ function joinForm(){
         <button class="btn" onclick="home()">뒤로</button>
       </div>
       <p class="note mt">게임 중에 화면이 꺼졌다면, 같은 방 코드와 같은 이름으로 들어오면 이어서 할 수 있어요.</p>
-      <div class="mt2"><b>열려 있는 방</b> <span class="note">(누르면 코드가 들어가요)</span></div>
-      <div id="roomList" class="mt"><div class="note">불러오는 중…</div></div>
     </div>
   </div>`;
   document.getElementById('jGo').onclick = () => joinRoom(document.getElementById('jCode').value, document.getElementById('jName').value);
