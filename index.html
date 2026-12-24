@@ -8,6 +8,11 @@
 <link href="https://fonts.googleapis.com/css2?family=Gaegu:wght@400;700&family=Noto+Sans+KR:wght@400;700;900&display=swap" rel="stylesheet">
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script>
+// 학교 인터넷 등에서 gstatic이 막히면 다른 곳(jsDelivr)에서 같은 Firebase 파일을 불러오기
+if(!window.firebase) document.write('<script src="https://cdn.jsdelivr.net/npm/firebase@10.12.2/firebase-app-compat.js"><\/script><script src="https://cdn.jsdelivr.net/npm/firebase@10.12.2/firebase-database-compat.js"><\/script>');
+else if(!window.firebase.database) document.write('<script src="https://cdn.jsdelivr.net/npm/firebase@10.12.2/firebase-database-compat.js"><\/script>');
+</script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <style>
 :root{
@@ -422,6 +427,21 @@ function nameOf(id){ return clean((S.players && S.players[id] && S.players[id].n
 function colorOf(id){ const i = S.order ? S.order.indexOf(id) : -1; if(i>=0) return COLORS[i%COLORS.length]; const ids=Object.keys(S.players||{}); return COLORS[Math.max(0,ids.indexOf(id))%COLORS.length]; }
 function isPlayer(){ return !!(S && S.players && S.players[me.id]) && !me.viewer; }
 function isHost(){ return S && S.host === me.id; }
+// 나갔거나 연결이 끊긴 학생 (기다리지 않음)
+function gone(id){ const p = S.players && S.players[id]; return !p || p.on === false || !!p.left; }
+// 방장 기기가 꺼졌을 때: 남아 있는 첫 번째 학생 기기가 대신 진행
+function hostAlive(){
+  if(!S) return false;
+  const hp = S.players && S.players[S.host];
+  if(hp) return hp.on !== false && !hp.left;
+  return !S.hostSeen || now() - S.hostSeen < 15000;
+}
+function acting(){
+  if(!S) return false;
+  if(isHost()) return true;
+  if(me.viewer || !S.order || S.phase === 'lobby' || hostAlive()) return false;
+  return S.order.find(id => !gone(id)) === me.id;
+}
 function timerFor(s){ return stepType(s)==='draw' ? (S.settings.timer||60) : GUESS_SEC; }
 function doneMap(k){ return (S.done && S.done[k]) || {}; }
 function myDone(){
@@ -497,7 +517,8 @@ function home(){
 
 function needFb(){
   if(db) return true;
-  modal(`<h2>온라인 설정이 필요해요</h2><p>파일 맨 위 <b>FIREBASE_CONFIG</b>에 Firebase 설정값을 넣어야 방을 만들 수 있어요.</p><div class="row mt"><button class="btn" onclick="closeModal()">닫기</button></div>`);
+  if(!window.firebase || !window.firebase.database) modal(`<h2>서버에 연결할 수 없어요</h2><p>온라인 기능에 필요한 파일을 불러오지 못했어요. 학교 인터넷 보안 프로그램이나 광고 차단 기능이 막고 있거나, 인터넷이 잠깐 끊겼을 수 있어요.</p><p class="note">새로고침(Ctrl+F5) 해 보고, 그래도 안 되면 다른 인터넷(휴대폰 핫스팟 등)이나 다른 브라우저(크롬·엣지)에서 열어 보세요.</p><div class="row mt"><button class="btn dark" onclick="location.reload()">새로고침</button><button class="btn" onclick="closeModal()">닫기</button></div>`);
+  else modal(`<h2>온라인 설정이 필요해요</h2><p>파일 맨 위 FIREBASE_CONFIG를 확인해 주세요.</p><div class="row mt"><button class="btn" onclick="closeModal()">닫기</button></div>`);
   return false;
 }
 
@@ -687,7 +708,7 @@ function enterRoom(code, id, name, viewer){
   if(!viewer){
     const pRef = stRef.child(`players/${id}/on`);
     connRef = db.ref('.info/connected');
-    connRef.on('value', s => { if(s.val()){ pRef.onDisconnect().set(false); pRef.set(true); } });
+    connRef.on('value', s => { if(s.val()){ pRef.onDisconnect().set(false); pRef.set(true); stRef.child(`players/${id}/left`).remove(); } });
   }
   stRef.on('value', snap => {
     S = snap.val();
@@ -718,30 +739,46 @@ async function leaveRoom(){
     const r = stRef; clearSaved(); leaveListeners();
     await r.child(`players/${me.id}`).remove(); home(); return;
   }
-  if(!confirm('게임 중이에요. 나가면 내 차례는 빈칸으로 넘어가요. 나갈까요?')) return;
+  if(!confirm('게임 중이에요. 나가면 내 차례는 빈칸으로 넘어가고, 친구들은 기다리지 않고 계속해요. 나갈까요?\n(같은 방 코드·이름으로 다시 들어오면 이어서 할 수 있어요)')) return;
+  try{ await withTimeout(stRef.child(`players/${me.id}`).update({ left:true, on:false }), 4000); }catch(e){}
   clearSaved(); leaveListeners(); home();
 }
 
 /* ===================== 진행 (방장 기기) ===================== */
 function hostTick(){
-  if(!S || !isHost()) return;
+  if(!S) return;
   const t = now();
+  // 전자칠판·선생님 모니터가 방장이면 살아 있다는 표시를 남김 (꺼지면 학생 기기가 이어서 진행)
+  if(isHost() && me.viewer && (!S.hostSeen || t - S.hostSeen > 5000)) stRef.update({ hostSeen: t });
+  if(!acting()) return;
   if(S.phase === 'word'){
     const d = doneMap('w');
-    if(S.order.every(id => d[id]) || t > S.timerEnd + 1500) guardRun('w', () => startStep(K()));
+    if(S.order.every(id => d[id] || gone(id)) || t > S.timerEnd + 1500) guardRun('w', () => startStep(K()));
   } else if(S.phase === 'play'){
     const d = doneMap('s'+S.step);
-    if(S.order.every(id => d[id]) || t > S.timerEnd + 5000) guardRun('s'+S.step, finishStep);
+    if(S.order.every(id => d[id] || gone(id)) || t > S.timerEnd + 5000) guardRun('s'+S.step, finishStep);
   } else if(S.phase === 'vote'){
     const v = S.votes || {};
-    if(S.order.every(id => v[id])) guardRun('v', () => stRef.update({ phase:'end' }));
+    if(S.order.every(id => v[id] || gone(id))) guardRun('v', () => stRef.update({ phase:'end' }));
   }
 }
+// 멈춰 있는 학생을 이번 게임에서 빼기 (그 학생 차례는 빈칸으로 넘어감)
+function skipPlayer(id){
+  if(!confirm(nameOf(id) + ' 학생을 이번 게임에서 뺄까요? 남은 차례는 빈칸으로 넘어가요. (같은 이름으로 다시 들어오면 이어서 할 수 있어요)')) return;
+  stRef.child('players/' + id + '/left').set(true);
+}
+function monSkip(c, id){ withRoom(c, () => skipPlayer(id)); }
 function guardRun(key, fn){
   const c = me.code;
   if(adv[c] === key) return;
   adv[c] = key;
-  Promise.resolve(fn()).catch(e => { console.error(e); adv[c] = ''; });
+  // 방장과 대신 진행하는 학생이 동시에 넘기지 않도록 한 번만 실행
+  const ctx = { S, stRef, me }, lk = (S.gid || '') + ':' + key;
+  ctx.stRef.child('lk').transaction(v => v === lk ? undefined : lk).then(r => {
+    if(!r || !r.committed) return;
+    const sv = { S, stRef, me }; S = ctx.S; stRef = ctx.stRef; me = ctx.me;
+    try{ return fn(); } finally { S = sv.S; stRef = sv.stRef; me = sv.me; }
+  }).catch(e => { console.error(e); adv[c] = ''; });
 }
 function startGame(){
   const ids = Object.keys(S.players || {});
@@ -796,7 +833,9 @@ function rematch(){
   db.ref(`${NODE}/${me.code}/live`).remove();
   for(const k in imgCache) delete imgCache[k];
   adv[me.code] = '';
-  stRef.update({ phase:'lobby', order:null, books:null, step:null, done:null, votes:null, rv:null, hide:null, timerEnd:null });
+  const u = { phase:'lobby', order:null, books:null, step:null, done:null, votes:null, rv:null, hide:null, timerEnd:null, lk:null };
+  Object.keys(S.players || {}).forEach(id => { if(S.players[id].left) u['players/' + id] = null; });   // 게임 중 나간 학생은 대기실에서 빼기
+  stRef.update(u);
 }
 function kick(id){ if(confirm(nameOf(id)+' 님을 내보낼까요?')) stRef.child('players/'+id).remove(); }
 function toggleLock(){ stRef.update({ locked: !S.locked }); }
@@ -846,7 +885,7 @@ async function submitVote(){
 function render(){
   if(!S) return;
   const ph = S.phase;
-  let key = ph + ':' + (isHost()?'h':'') ;
+  let key = ph + ':' + (isHost()?'h':'') + (acting()?'a':'') ;
   if(ph === 'lobby') key += JSON.stringify(S.players||{}) + JSON.stringify(S.settings);
   if(ph === 'word') key += myDone();
   if(ph === 'play') key += S.step + ':' + myDone();
@@ -878,11 +917,12 @@ function chipsHTML(statusKey){
     const p = S.players[id] || {}; let st = '';
     if(statusKey){
       const ok = statusKey === 'vote' ? !!(S.votes && S.votes[id]) : !!doneMap(statusKey)[id];
-      st = `<span class="st ${ok?'ok':''}">${ok?'완료':'하는 중'}</span>`;
+      st = p.left && !ok ? `<span class="st">나감</span>` : (p.on === false && !ok ? `<span class="st">끊김</span>` : `<span class="st ${ok?'ok':''}">${ok?'완료':'하는 중'}</span>`);
+      if(!ok && !p.left && acting() && id !== me.id) st += `<button class="x" style="border:1.5px solid var(--ink);border-radius:4px;background:#fff;color:var(--ink);padding:1px 8px" onclick="skipPlayer('${id}')" title="이번 게임에서 빼기">빼기</button>`;
     }
     const x = (S.phase==='lobby' && isHost() && id!==me.id) ? `${!me.viewer?`<button class="x" onclick="giveHost('${id}')" title="방장 넘기기">방장</button>`:''}<button class="x" onclick="kick('${id}')" title="내보내기">✕</button>` : '';
     const crown = id===S.host ? '<span class="st">방장</span>' : '';
-    return `<div class="chip ${p.on===false?'off':''}"><span class="sw" style="background:${colorOf(id)}"></span>${esc(clean(p.name))}${crown}${st}${x}</div>`;
+    return `<div class="chip ${p.on===false||p.left?'off':''}"><span class="sw" style="background:${colorOf(id)}"></span>${esc(clean(p.name))}${crown}${st}${x}</div>`;
   }).join('') + `</div>`;
 }
 
@@ -1025,7 +1065,7 @@ function hydrateImgs(){
 
 function buildReveal(){
   const r = S.rv, owner = S.order[r.b], book = S.books[owner], total = pageCount() + 1;
-  const host = isHost();
+  const host = acting();
   const ctrl = host ? `
     <div class="row mt2" style="justify-content:center">
       <button class="btn" onclick="rvMove(-1)">◀ 이전</button>
@@ -1037,7 +1077,7 @@ function buildReveal(){
     const cells = [`<div class="cell"><div class="txt">${esc(book.word)}</div><div class="who">처음 단어</div></div>`];
     for(let s = K(); s <= lastStep(); s++){
       const p = pg(owner, s);
-      const hb = host && p && !p.blank ? ` <button class="x" style="border:1px solid #333;border-radius:4px;background:#fff;font-size:12px" onclick="toggleHide('${owner}',${s})">${isHidden(owner,s)?'보이기':'가리기'}</button>` : '';
+      const hb = isHost() && p && !p.blank ? ` <button class="x" style="border:1px solid #333;border-radius:4px;background:#fff;font-size:12px" onclick="toggleHide('${owner}',${s})">${isHidden(owner,s)?'보이기':'가리기'}</button>` : '';
       cells.push(`<div class="cell">${pageHTML(owner, s, false)}<div class="who">${p?esc(nameOf(p.by)):''} · ${stepType(s)==='draw'?'그림':'추리'}${hb}</div></div>`);
     }
     body = `<div class="grid">${cells.join('')}</div>`;
@@ -1046,7 +1086,7 @@ function buildReveal(){
   } else {
     const s = K() + r.p - 1, p = pg(owner, s);
     body = `${pageHTML(owner, s, true)}<div class="byline">${p?esc(nameOf(p.by)):''}${stepType(s)==='draw'?'의 그림':'의 추리'}
-      ${host && p && !p.blank ? ` <button class="btn small" style="margin-left:8px" onclick="toggleHide('${owner}',${s})">${isHidden(owner,s)?'다시 보이기':'이 장 가리기'}</button>` : ''}</div>`;
+      ${isHost() && p && !p.blank ? ` <button class="btn small" style="margin-left:8px" onclick="toggleHide('${owner}',${s})">${isHidden(owner,s)?'다시 보이기':'이 장 가리기'}</button>` : ''}</div>`;
     if(r.p === total - 1){
       const last = pg(owner, lastStep());
       body += `<div class="compare"><span>처음 단어 <b>${esc(book.word)}</b></span><span>→</span><span>마지막 추리 <b>${last && !isHidden(owner, lastStep()) ? esc(clean(last.text)) : '(가린 글)'}</b></span></div>`;
@@ -1056,7 +1096,7 @@ function buildReveal(){
   $app.innerHTML = bookShell(colorOf(owner), `
     <div class="topbar"><h2>${esc(nameOf(owner))}의 스케치북</h2><span class="tag">${r.b+1} / ${nP()}</span></div>
     ${body}${dots}${ctrl}
-    ${host ? `<div class="row mt"><button class="btn small" onclick="leaveRoom()">방 닫기</button></div>` : ''}
+    ${isHost() ? `<div class="row mt"><button class="btn small" onclick="leaveRoom()">방 닫기</button></div>` : ''}
   `, 'max-width:960px;margin:6px auto');
   hydrateImgs();
 }
@@ -1073,7 +1113,7 @@ function buildVote(){
   }
   if(S.votes && S.votes[me.id]){
     $app.innerHTML = bookShell(colorOf(me.id), `<div class="wait"><div class="big">투표 완료! 다른 친구들을 기다리는 중…</div></div><div id="prog"></div>
-      ${isHost()?`<div class="row mt2"><button class="btn dark" onclick="stRef.update({phase:'end'})">결과 보기</button></div>`:''}`, 'max-width:984px;margin:10px auto');
+      ${acting()?`<div class="row mt2"><button class="btn dark" onclick="stRef.update({phase:'end'})">결과 보기</button></div>`:''}`, 'max-width:984px;margin:10px auto');
     return;
   }
   voteSel = { d:null, g:null };
@@ -1440,10 +1480,11 @@ function monCard(c, big){
     const p = (st.players || {})[id] || {};
     let badge = '', tk = '', pv = '', alert = false;
     if(p.on === false) badge = '<span class="badge off">꺼짐</span>';
+    if(p.left) badge = '<span class="badge off">나감</span>';
     if(st.phase === 'word'){ const ok = st.done && st.done.w && st.done.w[id]; badge = `<span class="badge ${ok?'ok':''}">${ok?'확인':'보는 중'}</span>`; tk = '내 단어: ' + esc(st.books[id].word); pv = esc(st.books[id].word); }
     else if(st.phase === 'play'){
       const t = mTask(st, id), ok = st.done && st.done['s' + st.step] && st.done['s' + st.step][id];
-      if(p.on !== false || ok) badge = `<span class="badge ${ok?'ok':''}">${ok?'완료':'하는 중'}</span>`;
+      if((p.on !== false && !p.left) || ok) badge = `<span class="badge ${ok?'ok':''}">${ok?'완료':'하는 중'}</span>`;
       tk = t.type === 'draw' ? `그리기: ${esc(clean(t.prompt))}` : `추리 중 · ${esc(names(t.owner))}의 책`;
       const lv = d.live && d.live[id];
       if(lv && lv.step === st.step){
@@ -1453,6 +1494,10 @@ function monCard(c, big){
     }
     else if(st.phase === 'vote'){ const ok = st.votes && st.votes[id]; badge = `<span class="badge ${ok?'ok':''}">${ok?'완료':'투표 중'}</span>`; }
     if(alert) alerts++;
+    if(['word','play','vote'].includes(st.phase) && !p.left){
+      const okNow = st.phase === 'vote' ? (st.votes && st.votes[id]) : (st.done && st.done[st.phase === 'word' ? 'w' : 's' + st.step] && st.done[st.phase === 'word' ? 'w' : 's' + st.step][id]);
+      if(!okNow) badge += `<button class="badge" style="cursor:pointer;margin-left:4px;background:#fff" onclick="event.stopPropagation();monSkip('${c}','${id}')" title="이번 게임에서 빼기">빼기</button>`;
+    }
     if(st.phase === 'lobby' || st.phase === 'reveal' || st.phase === 'end' || st.phase === 'vote')
       return `<div class="chip ${p.on===false?'off':''}" style="font-size:14px;padding:4px 8px"><span class="sw" style="background:${col(id)}"></span>${esc(clean(p.name))}${badge}</div>`;
     return `<div class="mtile ${alert?'alert':''}"><div class="nm"><span class="sw" style="background:${col(id)}"></span>${esc(clean(p.name))}${badge}</div><div class="tk">${tk}</div><div class="pv ${alert?'badtxt':''}">${pv}</div>${alert?'<div class="warnmsg" style="font-size:12px;margin-top:3px">금지어 입력 시도</div>':''}</div>`;
